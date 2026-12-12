@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Prepare an xwin /winsysroot for Chromium clang-cl cross builds."""
+
+import json
+import sys
+from pathlib import Path
+
+
+SDK_VERSION = "10.0.28000"
+CHROMIUM_SDK_VERSION = f"{SDK_VERSION}.0"
+MSVC_VERSION = "14.51"
+
+
+def fail(message: str) -> None:
+    raise SystemExit(message)
+
+
+# setup_toolchain.py asserts that cl.exe is findable on PATH, because that is how
+# it locates the MSVC binary directory. xwin ships no cl.exe at all -- it is a
+# clang-cl SDK, only headers and import libraries -- so the assertion fires on
+# every Windows cross build:
+#
+#   AssertionError: cl.exe is not found in PATH: None
+#
+# Make the lookup optional on non-Windows hosts. This is provably safe rather
+# than a workaround: the only consumers of vc_bin_dir are the msvc_toolchain
+# instantiations in build/toolchain/win/toolchain.gni, and those are guarded by
+# `if (host_os == "win")`. On a Linux host the block does not exist, so an empty
+# vc_bin_dir is never dereferenced. Chromium itself comments that it
+# "exclusively uses the win_clang_ toolchain" and that the MSVC one survives only
+# for V8 and WebRTC on Windows hosts.
+#
+# The edit is made idempotently and verified, because it is the one place hv8
+# writes to a tracked Chromium file: re-running must not double-apply, and a
+# silent failure must not surface later as a confusing GN error.
+WIN_SETUP_PATCH_MARKER = "# hv8: cl.exe is optional on cross hosts"
+
+WIN_SETUP_ORIGINAL = """            vc_bin_dir = FindFileInEnvList(env, 'PATH', os.pathsep, 'cl.exe')"""
+
+WIN_SETUP_PATCHED = """            # hv8: cl.exe is optional on cross hosts
+            vc_bin_dir = FindFileInEnvList(
+                env, 'PATH', os.pathsep, 'cl.exe',
+                optional=sys.platform not in ('win32', 'cygwin')
+            )"""
+
+
+def patch_win_setup_toolchain(chromium_src: Path) -> None:
+    target = chromium_src / "build" / "toolchain" / "win" / "setup_toolchain.py"
+    text = target.read_text()
+    if WIN_SETUP_PATCH_MARKER in text:
+        return
+    if WIN_SETUP_ORIGINAL not in text:
+        fail(
+            "cannot patch %s: the expected line was not found. Chromium changed; "
+            "update WIN_SETUP_ORIGINAL or drop the patch if cl.exe is now "
+            "optional upstream." % target
+        )
+    target.write_text(text.replace(WIN_SETUP_ORIGINAL, WIN_SETUP_PATCHED))
+    print(f"Patched {target} (cl.exe optional on cross hosts)")
+
+
+def main() -> None:
+    if len(sys.argv) != 3:
+        fail(f"usage: {Path(sys.argv[0]).name} XWIN_WINSYSROOT CHROMIUM_SRC")
+
+    root = Path(sys.argv[1]).resolve()
+    chromium_src = Path(sys.argv[2]).resolve()
+    sdk = root / "Windows Kits" / "10"
+    msvc = root / "VC" / "Tools" / "MSVC" / MSVC_VERSION
+    required = (
+        sdk / "Include" / SDK_VERSION / "um" / "windows.h",
+        sdk / "Lib" / SDK_VERSION / "um" / "x64" / "kernel32.lib",
+        sdk / "Lib" / SDK_VERSION / "um" / "x86" / "kernel32.lib",
+        sdk / "Lib" / SDK_VERSION / "um" / "arm64" / "kernel32.lib",
+        msvc / "include" / "vcruntime.h",
+        msvc / "include" / "atldef.h",
+        msvc / "lib" / "x64" / "libcmt.lib",
+        msvc / "lib" / "x86" / "libcmt.lib",
+        msvc / "lib" / "arm64" / "libcmt.lib",
+        chromium_src
+        / "third_party/llvm-build/Release+Asserts/lib/clang/24/lib/windows"
+        / "clang_rt.builtins-x86_64.lib",
+        chromium_src
+        / "third_party/llvm-build/Release+Asserts/lib/clang/24/lib/windows"
+        / "clang_rt.builtins-i386.lib",
+        chromium_src
+        / "third_party/llvm-build/Release+Asserts/lib/clang/24/lib/windows"
+        / "clang_rt.builtins-aarch64.lib",
+    )
+    missing = [str(path) for path in required if not path.exists()]
+    if missing:
+        fail("xwin winsysroot is incomplete:\n" + "\n".join(missing))
+
+    include = [
+        ["Windows Kits", "10", "Include", CHROMIUM_SDK_VERSION, part]
+        for part in ("um", "shared", "winrt", "ucrt")
+    ]
+    include.append(["VC", "Tools", "MSVC", MSVC_VERSION, "include"])
+    common = {
+        "VSINSTALLDIR": [["."]],
+        "VCINSTALLDIR": [["VC"]],
+        "VCToolsInstallDir": [["VC", "Tools", "MSVC", MSVC_VERSION]],
+        "INCLUDE": include,
+        "LIBPATH": [],
+        "PATH": [],
+    }
+    bin_dir = sdk / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for cpu in ("x86", "x64", "arm64"):
+        env = dict(common)
+        env["LIB"] = [
+            ["VC", "Tools", "MSVC", MSVC_VERSION, "lib", cpu],
+            ["Windows Kits", "10", "Lib", SDK_VERSION, "um", cpu],
+            ["Windows Kits", "10", "Lib", SDK_VERSION, "ucrt", cpu],
+        ]
+        output = bin_dir / f"SetEnv.{cpu}.json"
+        content = json.dumps({"env": env}, indent=2) + "\n"
+        if not output.exists() or output.read_text() != content:
+            output.write_text(content)
+
+    # Chromium's pinned SDK identifier has a fourth component; xwin's layout
+    # omits it. Clang discovers either layout, while vs_toolchain.py needs this
+    # alias for its SDK capability check.
+    include_alias = sdk / "Include" / CHROMIUM_SDK_VERSION
+    if not include_alias.exists():
+        include_alias.symlink_to(SDK_VERSION, target_is_directory=True)
+    lib_alias = sdk / "Lib" / CHROMIUM_SDK_VERSION
+    if not lib_alias.exists():
+        lib_alias.symlink_to(SDK_VERSION, target_is_directory=True)
+    for alias, target in (("NCrypt.h", "ncrypt.h"), ("Winsock2.h", "winsock2.h")):
+        header_alias = sdk / "Include" / SDK_VERSION / "um" / alias
+        if not header_alias.exists():
+            header_alias.symlink_to(target)
+
+    patch_win_setup_toolchain(chromium_src)
+
+    toolchain_json = chromium_src / "build" / "win_toolchain.json"
+    toolchain = {
+        "path": str(root),
+        "version": "2026",
+        "win_sdk": str(sdk),
+        "wdk": str(sdk),
+        "runtime_dirs": [],
+    }
+    content = json.dumps(toolchain, indent=2) + "\n"
+    if not toolchain_json.exists() or toolchain_json.read_text() != content:
+        toolchain_json.write_text(content)
+
+    print(f"Prepared Chromium xwin metadata in {root} and {toolchain_json}")
+
+
+if __name__ == "__main__":
+    main()

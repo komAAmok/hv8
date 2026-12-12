@@ -1,0 +1,138 @@
+# Copyright 2026 The hv8 Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# hv8 keeps its build flag local. Only this file reads it, so declaring it here
+# avoids patching a shared Chromium file that other projects also modify.
+declare_args() {
+  # Signals that hv8, a minimal V8 embedder for browser-environment emulation,
+  # is being built.
+  is_hv8_build = false
+}
+
+assert(!is_hv8_build || is_win || is_linux || is_mac,
+       "hv8 supports Windows, Linux, and macOS only")
+
+
+config("public_headers") {
+  include_dirs = [ "." ]
+}
+
+shared_library("hv8") {
+  sources = [
+    "host.cc",
+    "host.h",
+    "hv8.cc",
+    "hv8.h",
+    "hv8_internal.h",
+    "hv8_value.cc",
+    "hv8_version_generated.h",
+    # Web IDL surface, offline resources and crypto. These live in the library,
+    # not the Python binding, because building V8 templates needs the V8 C++ API
+    # and the library exports only hv8_* symbols (see hv8/hv8.h).
+    "interface_factory.cc",
+    "raster.cc",
+    "raster.h",
+    "interface_factory.h",
+    "interfaces.cc",
+    "resource_pool.cc",
+    "resource_pool.h",
+    "webcrypto.cc",
+    "webcrypto.h",
+    "zlib_stream.cc",
+    "zlib_stream.h",
+  ]
+
+  defines = [ "HV8_IMPLEMENTATION" ]
+
+  # The unsafe-buffer plugin is removed for this target.
+  #
+  # hv8's C ABI is a boundary between a C library and arbitrary callers: every
+  # handle is an opaque pointer, every byte range arrives as (pointer, length),
+  # and the crypto/HTTP entry points must read caller-owned buffers directly.
+  # Those are exactly the constructs the plugin rejects, and "fixing" them would
+  # mean replacing the ABI with spans, which is not expressible in C.
+  #
+  # This is the same reasoning Chromium applies to -v8/ in
+  # build/config/unsafe_buffers_paths.txt: an exemption for code whose interface
+  # is inherently pointer-based, not a licence to index out of bounds. Bounds are
+  # still checked where they can be (see the loop conditions and the explicit
+  # length arguments throughout).
+  configs -= [ "//build/config/clang:unsafe_buffers" ]
+
+  public_configs = [ ":public_headers" ]
+
+  # BoringSSL supplies SHA-256 / HMAC / AES-GCM for crypto.subtle. Using
+  # Chromium's copy rather than a hand-rolled implementation is deliberate: the
+  # output of these primitives is directly observable, so it must match a real
+  # browser byte for byte. The headers are added directly because reading them
+  # through a GN target would pull //third_party/boringssl's own build config,
+  # which is a Chromium target (see AGENTS.md 1.1).
+  include_dirs = [ "//third_party/boringssl/src/include" ]
+
+
+  # Only targets that live in the v8/ repository are linked: no //base, no
+  # //gin.
+  #
+  # //v8:v8_monolith is deliberately NOT used. It is a complete_static_lib, so
+  # it already contains its transitive dependencies (perfetto, absl, zlib)
+  # while GN also links those same targets separately, which produces
+  # "duplicate symbol" errors at link time. Depending on the real targets lets
+  # GN deduplicate them.
+  #
+  # v8_headers carries the public include dirs and the header-only feature
+  # defines (pointer compression, sandbox, ...). Without it hv8 would compile
+  # against a different set of defines than the library it links, which is a
+  # silent ABI mismatch rather than a build error.
+  # //third_party/boringssl is the one non-V8 dependency, added because
+  # crypto.subtle's output is directly observable and must match a browser byte
+  # for byte. It was verified to pull no //base code (its only dep is a licence
+  # header), so the "V8 only" rule in AGENTS.md 1.1 is relaxed for it in the
+  # narrow, documented way recorded there.
+  deps = [
+    "//third_party/boringssl",
+    "//third_party/zlib",
+    "//v8",
+    "//v8:v8_headers",
+    "//v8:v8_libplatform",
+  ]
+
+  if (is_win) {
+    inputs = [ "hv8.def" ]
+    ldflags = [
+      "/DEF:" + rebase_path(inputs[0], root_build_dir),
+      # The Windows SDK and CRT come from xwin rather than an installed Visual
+      # Studio. Their .obj files carry debug info that references PDB paths from
+      # the machine Microsoft built them on (D:\a\_work\...), which do not
+      # exist here, so lld-link reports LNK4099 for every such object and then
+      # stops. The code is unaffected: /DEBUG only controls debug info, and
+      # symbol_level is 0 for every target. Ignoring 4099 is the standard
+      # accommodation when cross-linking against a relocated winsysroot.
+      "/ignore:4099",
+    ]
+  } else if (is_linux) {
+    inputs = [ "hv8.lds" ]
+    ldflags = [
+      "-Wl,--version-script=" + rebase_path(inputs[0], root_build_dir),
+      "-Wl,-z,noseparate-code",
+    ]
+  } else if (is_mac) {
+    inputs = [ "hv8.exports" ]
+    ldflags = [
+      "-Wl,-exported_symbols_list," + rebase_path(inputs[0], root_build_dir),
+
+    ]
+  }
+}
+
+executable("hv8_smoke") {
+  sources = [ "hv8_smoke.c" ]
+  configs += [ ":public_headers" ]
+  deps = [ ":hv8" ]
+  if (is_win) {
+    # Same relocated-winsysroot problem as the library: the CRT objects carry
+    # PDB references from the machine Microsoft built them on. See the hv8
+    # target above.
+    ldflags = [ "/ignore:4099" ]
+  }
+}

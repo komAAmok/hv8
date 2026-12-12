@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hv8"
+description = "Minimal V8 embedder for browser-environment emulation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "BSD-3-Clause" }
+dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://github.com/komAAmok/hv8"
+
+[tool.setuptools]
+packages = ["hv8"]
+
+[tool.setuptools.package-data]
+# The extension and the core library are the package. setuptools ships only .py
+# files by default, which produces a wheel that installs and then fails at
+# import, so they are declared explicitly.
+hv8 = ["_hv8*.so", "libhv8.so", "*.dylib", "hv8.dll"]
+
+[tool.setuptools.dynamic]
+# VERSION is the single source of truth: the C header is generated from it and
+# the Python package reports it, so a wheel and the library inside it cannot
+# disagree about their version.
+version = { file = ["VERSION"] }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# gate tests are the AGENTS.md acceptance gates; they are slower and are run
+# separately by tools/run-python-tests.sh --gates
+markers = [
+    "gate: AGENTS.md acceptance gate (G2-G5)",
+]
